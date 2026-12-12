@@ -73,6 +73,24 @@ jobs:
             npm install
           fi
 
+      # The desktop-control backend links against X11/Wayland, screen capture
+      # (pipewire/gbm/drm) and clipboard libraries on Linux; their pkg-config
+      # files are not preinstalled on the runner.
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libdrm-dev \
+            libgbm-dev \
+            libegl1-mesa-dev
+
       # Backend plugins compile a Rust cdylib; frontend-only plugins have no
       # backend/ and skip these steps.
       - uses: dtolnay/rust-toolchain@stable

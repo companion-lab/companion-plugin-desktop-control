@@ -4,7 +4,7 @@
 use crate::platform::AppInfo;
 use serde_json::{json, Value};
 use uiautomation::patterns::UIInvokePattern;
-use uiautomation::UIAutomation;
+use uiautomation::{UIAutomation, UITreeWalker};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, MessageBoxW, SetForegroundWindow,
@@ -71,9 +71,12 @@ pub fn accessibility_tree(
     max_nodes: usize,
 ) -> Result<String, String> {
     let automation = UIAutomation::new().map_err(|e| format!("UIAutomation: {e}"))?;
+    let walker = automation
+        .create_tree_walker()
+        .map_err(|e| format!("UIAutomation tree walker: {e}"))?;
     let root = match window_id {
         Some(id) => automation
-            .element_from_handle(id as isize)
+            .element_from_handle((id as isize).into())
             .map_err(|e| format!("window handle {id}: {e}"))?,
         None => automation
             .get_root_element()
@@ -82,13 +85,13 @@ pub fn accessibility_tree(
 
     let mut lines = Vec::new();
     let mut path = Vec::new();
-    walk(&automation, &root, &mut path, 0, max_depth, max_nodes, &mut lines);
+    walk(&walker, &root, &mut path, 0, max_depth, max_nodes, &mut lines);
     Ok(lines.join("\n"))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn walk(
-    automation: &UIAutomation,
+    walker: &UITreeWalker,
     element: &uiautomation::UIElement,
     path: &mut Vec<usize>,
     depth: usize,
@@ -116,12 +119,12 @@ fn walk(
     if depth >= max_depth {
         return;
     }
-    let Some(children) = automation.get_children(element) else {
+    let Some(children) = walker.get_children(element) else {
         return;
     };
     for (i, child) in children.iter().enumerate() {
         path.push(i);
-        walk(automation, child, path, depth + 1, max_depth, max_nodes, lines);
+        walk(walker, child, path, depth + 1, max_depth, max_nodes, lines);
         path.pop();
         if lines.len() >= max_nodes {
             return;
@@ -144,11 +147,14 @@ pub fn press_element(element_ref: &str) -> Result<String, String> {
         .map_err(|_| format!("bad path in {element_ref:?}"))?;
 
     let automation = UIAutomation::new().map_err(|e| format!("UIAutomation: {e}"))?;
+    let walker = automation
+        .create_tree_walker()
+        .map_err(|e| format!("UIAutomation tree walker: {e}"))?;
     let mut element = automation
         .get_root_element()
         .map_err(|e| format!("UIAutomation root: {e}"))?;
     for index in path {
-        let children = automation
+        let children = walker
             .get_children(&element)
             .ok_or("element has no children")?;
         element = children
