@@ -10,7 +10,6 @@ use serde_json::{json, Value};
 use std::process::Command;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ClientMessageData, ClientMessageEvent, ConnectionExt, EventMask};
-use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 fn connect() -> Result<(RustConnection, usize), String> {
@@ -64,7 +63,7 @@ pub fn focus_window(
         false,
         root,
         EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-        Event::ClientMessage(event),
+        &event,
     )
     .map_err(|e| e.to_string())?;
     conn.flush().map_err(|e| e.to_string())?;
