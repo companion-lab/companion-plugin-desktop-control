@@ -31,4 +31,12 @@ export default definePlugin((ctx) => {
       return <SettingsTab ctx={ctx} />;
     },
   });
+
+  // Reinforce the observe → act → verify loop for every model, including the
+  // Gemini Live session (which is server-driven and has no client-side loop).
+  ctx.systemPrompt.register({
+    id: "desktop-control.observe-act-verify",
+    order: 40,
+    text: `When using desktop-control tools, work in a loop: after every action, observe the result before deciding the next step (take a screenshot or read the accessibility tree). Never repeat an identical click or key press more than twice without new evidence. Keep going until the user's goal is complete, then summarize briefly. Coordinates are screen points; element references come from get_accessibility_tree.`,
+  });
 });

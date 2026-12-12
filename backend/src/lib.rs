@@ -15,6 +15,7 @@ mod safety;
 mod settings;
 mod tools;
 
+use base64::Engine as _;
 use companion_plugin_sdk::{export_plugin, Plugin, PluginCtx, ToolDef};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -142,6 +143,7 @@ fn tool_defs() -> Vec<ToolDef> {
                         "required": ["x", "y", "width", "height"],
                     },
                     "format": { "type": "string", "enum": ["jpeg", "png"], "description": "Image format; default jpeg" },
+                    "include_text": { "type": "boolean", "description": "Append an OCR text excerpt (default true). Useful when the model cannot see images." },
                 }),
                 &[],
             ),
@@ -374,7 +376,9 @@ impl DesktopControl {
                 let button = args["button"].as_str().unwrap_or("left");
                 let clicks = args["clicks"].as_u64().unwrap_or(1).clamp(1, 3) as u32;
                 input::click(x, y, button, clicks)?;
-                Ok(json!({ "clicked": button, "clicks": clicks, "at": [x, y] }))
+                Ok(with_state(
+                    json!({ "clicked": button, "clicks": clicks, "at": [x, y] }),
+                ))
             }
             "mouse_drag" => {
                 self.guard(name, args)?;
@@ -384,7 +388,7 @@ impl DesktopControl {
                     args["button"].as_str().unwrap_or("left"),
                     args["duration_ms"].as_u64(),
                 )?;
-                Ok(json!({ "dragged": true }))
+                Ok(with_state(json!({ "dragged": true })))
             }
             "mouse_scroll" => {
                 self.guard(name, args)?;
@@ -402,7 +406,9 @@ impl DesktopControl {
                     .as_str()
                     .ok_or("text is required")?;
                 input::type_text(text, args["interval_ms"].as_u64())?;
-                Ok(json!({ "typed_chars": text.chars().count() }))
+                Ok(with_state(
+                    json!({ "typed_chars": text.chars().count() }),
+                ))
             }
             "press_key" => {
                 self.guard(name, args)?;
@@ -416,9 +422,11 @@ impl DesktopControl {
                     })
                     .unwrap_or_default();
                 input::press_key(key, &modifiers)?;
-                Ok(json!({ "pressed": key, "modifiers": modifiers }))
+                Ok(with_state(
+                    json!({ "pressed": key, "modifiers": modifiers }),
+                ))
             }
-            "screenshot" => screen::screenshot(args),
+            "screenshot" => self.screenshot(args),
             "list_displays" => Ok(json!({ "displays": geometry::list_displays()? })),
             "list_windows" => Ok(json!({ "windows": screen::list_windows()? })),
             "focus_window" => {
@@ -456,6 +464,50 @@ impl DesktopControl {
             "wait_for" => self.wait_for(args),
             other => Err(format!("unknown tool: {other}")),
         }
+    }
+
+    /// Screenshot plus a short OCR excerpt in the text field, so text-only
+    /// channels (Gemini Live function responses) still get screen feedback.
+    fn screenshot(&self, args: &Value) -> Result<Value, String> {
+        let mut shot = screen::screenshot(args)?;
+        if !args["include_text"].as_bool().unwrap_or(true) {
+            return Ok(shot);
+        }
+        let Some(encoded) = shot["companion_media"]["image"]["data_base64"].as_str() else {
+            return Ok(shot);
+        };
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+            return Ok(shot);
+        };
+        let Ok(image) = image::load_from_memory(&bytes) else {
+            return Ok(shot);
+        };
+        let rgba = image.to_rgba8();
+        // Missing models or an OCR failure must never break a capture.
+        let Ok(matches) = self.with_ocr(|engine| engine.find(&rgba, "")) else {
+            return Ok(shot);
+        };
+        let mut excerpt = matches
+            .iter()
+            .map(|m| m.text.trim())
+            .filter(|t| !t.is_empty())
+            .take(20)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if excerpt.is_empty() {
+            return Ok(shot);
+        }
+        const MAX_CHARS: usize = 1500;
+        if excerpt.chars().count() > MAX_CHARS {
+            excerpt = excerpt.chars().take(MAX_CHARS).collect::<String>() + "…";
+        }
+        let text = shot["companion_media"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        shot["companion_media"]["text"] =
+            Value::String(format!("{text}\n\nVisible text (OCR):\n{excerpt}"));
+        Ok(shot)
     }
 
     fn find_text(&self, args: &Value) -> Result<Value, String> {
@@ -682,6 +734,28 @@ fn is_mutating(tool: &str) -> bool {
     )
 }
 
+/// What the desktop looks like right after an action: the model needs this to
+/// decide the next step when images are not delivered (e.g. Live voice).
+fn after_state() -> Value {
+    let app = platform::frontmost_app();
+    let cursor = input::cursor_position().ok();
+    json!({
+        "frontmost_app": app.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+        "frontmost_window": app.and_then(|a| a.title).unwrap_or_default(),
+        "cursor_x": cursor.map(|c| c.0),
+        "cursor_y": cursor.map(|c| c.1),
+    })
+}
+
+fn with_state(mut value: Value) -> Value {
+    if let (Some(obj), Value::Object(state)) = (value.as_object_mut(), after_state()) {
+        for (k, v) in state {
+            obj.insert(k, v);
+        }
+    }
+    value
+}
+
 fn arg_i32(args: &Value, key: &str) -> Result<i32, String> {
     args[key]
         .as_i64()
@@ -832,6 +906,34 @@ mod tests {
                 Ok(matches) => println!("ocr recognized lines: {}", matches.len()),
                 Err(e) => println!("ocr failed: {e}"),
             }
+        }
+    }
+
+    /// Exercises the full screenshot tool: capture, encode, decode and OCR
+    /// excerpt. Run: cargo test --release live_screenshot_tool -- --ignored
+    #[test]
+    #[ignore = "captures the real screen"]
+    fn live_screenshot_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plugin = DesktopControl::new();
+        plugin.data_dir = dir.path().to_path_buf();
+        plugin.plugin_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        *plugin.settings.lock() = Settings::default();
+
+        let out = plugin
+            .handle_tool(&json!({"name":"screenshot","args":{}}))
+            .expect("screenshot");
+        let text = out["companion_media"]["text"].as_str().unwrap_or("");
+        eprintln!("{}", text.chars().take(400).collect::<String>());
+        assert!(out["companion_media"]["image"]["data_base64"].as_str().is_some());
+        if ocr::assets_dir(&plugin.plugin_dir)
+            .join(ocr::DETECTION_MODEL)
+            .exists()
+        {
+            assert!(
+                text.contains("Visible text (OCR)"),
+                "OCR excerpt missing from screenshot text"
+            );
         }
     }
 

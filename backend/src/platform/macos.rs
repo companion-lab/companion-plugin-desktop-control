@@ -58,13 +58,27 @@ pub fn request_accessibility_permission() -> Value {
 }
 
 pub fn frontmost_app() -> Option<AppInfo> {
-    let windows = xcap::Window::all().ok()?;
-    let focused = windows
-        .into_iter()
-        .find(|w| w.is_focused().unwrap_or(false))?;
+    // System Events reports the real frontmost process; xcap's per-window
+    // `is_focused` can be true for several windows at once.
+    let out = osascript(
+        r#"tell application "System Events"
+set p to first application process whose frontmost is true
+set n to name of p
+set w to ""
+try
+  set w to name of front window of p
+end try
+return n & linefeed & w
+end tell"#,
+    )?;
+    let mut lines = out.lines();
+    let name = lines.next().unwrap_or("").trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
     Some(AppInfo {
-        name: focused.app_name().unwrap_or_default(),
-        title: focused.title().ok().filter(|t| !t.is_empty()),
+        name,
+        title: lines.next().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string),
     })
 }
 
@@ -161,16 +175,39 @@ fn parse_ref(value: &str) -> Result<(i32, Vec<usize>), String> {
     Ok((pid, path))
 }
 
+/// AX reads fail with `kAXErrorCannotComplete` while an app is busy; a short
+/// retry turns most of those into a usable tree.
+fn children_with_retry(element: &AXUIElement, depth: usize) -> Result<Vec<AXUIElement>, String> {
+    let mut last = String::new();
+    for attempt in 0..3u64 {
+        match element.children() {
+            Ok(children) => return Ok(children.iter().map(|c| (*c).clone()).collect()),
+            Err(e) => {
+                last = format!("{e}");
+                std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+            }
+        }
+    }
+    Err(format!(
+        "read children at depth {depth}: {last}. The app may be busy; retry, or take a screenshot and use mouse_click at coordinates."
+    ))
+}
+
 fn resolve(pid: i32, path: &[usize]) -> Result<AXUIElement, String> {
     let mut element = AXUIElement::application(pid);
+    // Don't let one unresponsive app block the whole plugin call.
+    let _ = element.set_messaging_timeout(2.0);
     for (depth, index) in path.iter().enumerate() {
-        let children = element
-            .children()
-            .map_err(|e| format!("read children at depth {depth}: {e}"))?;
+        let children = children_with_retry(&element, depth)?;
         element = children
-            .get(*index as isize)
-            .map(|item| (*item).clone())
-            .ok_or_else(|| format!("element path {} no longer exists", node_ref(pid, path)))?;
+            .get(*index)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "element path {} no longer exists; call get_accessibility_tree again",
+                    node_ref(pid, path)
+                )
+            })?;
     }
     Ok(element)
 }
@@ -278,9 +315,11 @@ pub fn press_element(element_ref: &str) -> Result<String, String> {
     let (pid, path) = parse_ref(element_ref)?;
     let element = resolve(pid, &path)?;
     let desc = describe(&element);
-    element
-        .perform_action(&CFString::new("AXPress"))
-        .map_err(|e| format!("press {desc}: {e}"))?;
+    element.perform_action(&CFString::new("AXPress")).map_err(|e| {
+        format!(
+            "press {desc}: {e}. The element may be stale or the app busy: call get_accessibility_tree again, or take a screenshot and use mouse_click at its coordinates."
+        )
+    })?;
     Ok(format!("Pressed {desc}"))
 }
 
