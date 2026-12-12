@@ -1,0 +1,13 @@
+# Build outputs
+node_modules/
+backend/target/
+dist/
+dist-ci/
+frontend.js
+
+# OCR models are downloaded, not committed
+assets/ocr/*.onnx
+assets/ocr/*.rten
+
+# macOS
+.DS_Store

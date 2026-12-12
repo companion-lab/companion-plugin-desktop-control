@@ -1,0 +1,14 @@
+{
+  "id": "desktop-control",
+  "name": "Desktop Control",
+  "version": "0.1.0",
+  "description": "Cross-platform desktop control: mouse, keyboard, screenshots, windows, accessibility tree, OCR text finding, clipboard and waits.",
+  "abi": 3,
+  "permissions": ["storage", "events", "tools", "capabilities", "screen"],
+  "backend": {
+    "library": "libdesktop_control_backend.dylib"
+  },
+  "frontend": {
+    "entry": "frontend.js"
+  }
+}
