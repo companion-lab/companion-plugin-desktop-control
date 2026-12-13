@@ -38,7 +38,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest,  platform: linux-x86_64 }
+          # Pin the oldest supported glibc so the .so loads on older distros.
+          - { os: ubuntu-22.04,   platform: linux-x86_64 }
           - { os: macos-15,       platform: macos-arm64 }
           - { os: macos-15-intel, platform: macos-x86_64 }
           - { os: windows-latest, platform: windows-x86_64 }
