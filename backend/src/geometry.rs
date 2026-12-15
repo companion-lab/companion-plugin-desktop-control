@@ -90,6 +90,32 @@ pub fn display_containing(displays: &[DisplayInfo], x: i32, y: i32) -> Option<&D
     displays.iter().find(|d| d.contains(x, y))
 }
 
+/// Display selected by an optional id, falling back to the primary display.
+pub fn display_by_id_or_primary<'a>(
+    displays: &'a [DisplayInfo],
+    display_id: Option<u32>,
+) -> &'a DisplayInfo {
+    match display_id {
+        Some(id) => displays
+            .iter()
+            .find(|d| d.id == id)
+            .unwrap_or_else(|| primary_display(displays)),
+        None => primary_display(displays),
+    }
+}
+
+/// Map relative fractions (0..1 from the display's top-left) to absolute
+/// screen points. Resolution independent: survives image/video downscaling
+/// because the model estimates a share of the frame rather than pixels.
+pub fn fraction_to_point(display: &DisplayInfo, nx: f64, ny: f64) -> (i32, i32) {
+    let nx = nx.clamp(0.0, 1.0);
+    let ny = ny.clamp(0.0, 1.0);
+    (
+        display.x + (nx * display.width as f64).round() as i32,
+        display.y + (ny * display.height as f64).round() as i32,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +150,46 @@ mod tests {
         assert_eq!(d.point_to_pixel(-1820, 150), (200, 100));
         assert!(d.contains(-1820, 150));
         assert!(!d.contains(0, 0));
+    }
+
+    #[test]
+    fn fraction_maps_to_primary_points() {
+        let d = retina(); // 1512x982 at (0,0)
+        assert_eq!(fraction_to_point(&d, 0.0, 0.0), (0, 0));
+        assert_eq!(fraction_to_point(&d, 1.0, 1.0), (1512, 982));
+        assert_eq!(fraction_to_point(&d, 0.5, 0.5), (756, 491));
+    }
+
+    #[test]
+    fn fraction_respects_negative_display_origin() {
+        let d = DisplayInfo {
+            x: -1920,
+            y: -1080,
+            ..retina()
+        };
+        // Top-left of the secondary display is its negative origin.
+        assert_eq!(fraction_to_point(&d, 0.0, 0.0), (-1920, -1080));
+        assert_eq!(fraction_to_point(&d, 1.0, 1.0), (-408, -98));
+    }
+
+    #[test]
+    fn fraction_is_clamped() {
+        let d = retina();
+        assert_eq!(fraction_to_point(&d, -0.5, 2.0), (0, 982));
+    }
+
+    #[test]
+    fn selects_display_by_id_else_primary() {
+        let main = retina();
+        let left = DisplayInfo {
+            id: 2,
+            x: -1920,
+            ..retina()
+        };
+        let displays = vec![main.clone(), left.clone()];
+        assert_eq!(display_by_id_or_primary(&displays, Some(2)).id, 2);
+        assert_eq!(display_by_id_or_primary(&displays, Some(999)).id, 1);
+        assert_eq!(display_by_id_or_primary(&displays, None).id, 1);
     }
 
     #[test]

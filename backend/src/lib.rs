@@ -42,23 +42,31 @@ fn tool_defs() -> Vec<ToolDef> {
     vec![
         td(
             "mouse_move",
-            "- Move the pointer to an absolute screen position, in screen points.
-- Use for hovering; use mouse_click to click. Coordinates come from screenshot text or get_accessibility_tree.",
+            "- Move the pointer to a screen position.
+- Use for hovering; use mouse_click to click.
+- Prefer nx/ny fractions (0..1 of the display) when estimating from a Live/video or any downscaled frame: they are resolution independent. Use integer x/y screen points with a grid-labeled screenshot.",
             schema(
                 json!({
-                    "x": { "type": "integer", "description": "Screen X in points" },
+                    "nx": { "type": "number", "description": "Relative X as a fraction 0..1 of the display width from the left. Preferred for video/Live frames." },
+                    "ny": { "type": "number", "description": "Relative Y as a fraction 0..1 of the display height from the top. Preferred for video/Live frames." },
+                    "display_id": { "type": "integer", "description": "Optional target display for nx/ny; default primary" },
+                    "x": { "type": "integer", "description": "Screen X in points (with a grid-labeled screenshot)" },
                     "y": { "type": "integer", "description": "Screen Y in points" },
                     "duration_ms": { "type": "integer", "description": "Optional smooth-move duration; omit for instant" },
                 }),
-                &["x", "y"],
+                &[],
             ),
         ),
         td(
             "mouse_click",
-            "- Click a mouse button, optionally moving to (x, y) first.
-- `clicks` supports double/triple click. Coordinates are screen points.",
+            "- Click a mouse button, optionally moving to a position first.
+- `clicks` supports double/triple click.
+- Prefer nx/ny fractions (0..1) when estimating from a Live/video or downscaled frame; use integer x/y screen points with a grid-labeled screenshot. Omit both to click at the current cursor.",
             schema(
                 json!({
+                    "nx": { "type": "number", "description": "Relative X as a fraction 0..1 of the display width from the left. Preferred for video/Live frames." },
+                    "ny": { "type": "number", "description": "Relative Y as a fraction 0..1 of the display height from the top. Preferred for video/Live frames." },
+                    "display_id": { "type": "integer", "description": "Optional target display for nx/ny; default primary" },
                     "x": { "type": "integer", "description": "Optional screen X in points" },
                     "y": { "type": "integer", "description": "Optional screen Y in points" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Button; default left" },
@@ -69,10 +77,16 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         td(
             "mouse_drag",
-            "- Press the button at (from_x, from_y), move to (to_x, to_y), release.
-- Use for selecting text, moving sliders or drag-and-drop. Coordinates are screen points.",
+            "- Press the button at the start point, move to the end point, release.
+- Use for selecting text, moving sliders or drag-and-drop.
+- Prefer from_nx/from_ny/to_nx/to_ny fractions (0..1) for video/Live frames; otherwise use integer from_x/from_y/to_x/to_y screen points.",
             schema(
                 json!({
+                    "from_nx": { "type": "number", "description": "Start relative X fraction 0..1" },
+                    "from_ny": { "type": "number", "description": "Start relative Y fraction 0..1" },
+                    "to_nx": { "type": "number", "description": "End relative X fraction 0..1" },
+                    "to_ny": { "type": "number", "description": "End relative Y fraction 0..1" },
+                    "display_id": { "type": "integer", "description": "Optional target display for fraction coords; default primary" },
                     "from_x": { "type": "integer", "description": "Start X in points" },
                     "from_y": { "type": "integer", "description": "Start Y in points" },
                     "to_x": { "type": "integer", "description": "End X in points" },
@@ -80,7 +94,7 @@ fn tool_defs() -> Vec<ToolDef> {
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Button; default left" },
                     "duration_ms": { "type": "integer", "description": "Drag duration; default 300" },
                 }),
-                &["from_x", "from_y", "to_x", "to_y"],
+                &[],
             ),
         ),
         td(
@@ -91,8 +105,10 @@ fn tool_defs() -> Vec<ToolDef> {
                 json!({
                     "dx": { "type": "integer", "description": "Horizontal scroll amount; default 0" },
                     "dy": { "type": "integer", "description": "Vertical scroll amount; positive scrolls down" },
-                    "x": { "type": "integer", "description": "Optional X to move to first" },
-                    "y": { "type": "integer", "description": "Optional Y to move to first" },
+                    "nx": { "type": "number", "description": "Optional relative X fraction 0..1 to move to first (video/Live frames)" },
+                    "ny": { "type": "number", "description": "Optional relative Y fraction 0..1 to move to first" },
+                    "x": { "type": "integer", "description": "Optional X in points to move to first" },
+                    "y": { "type": "integer", "description": "Optional Y in points to move to first" },
                 }),
                 &[],
             ),
@@ -373,15 +389,17 @@ impl DesktopControl {
         match name {
             "mouse_move" => {
                 self.guard(name, args)?;
-                let x = arg_i32(args, "x")?;
-                let y = arg_i32(args, "y")?;
+                let (x, y) =
+                    resolve_endpoint(args, "nx", "ny", "x", "y", true)?.expect("required");
                 input::move_mouse(x, y, args["duration_ms"].as_u64())?;
                 Ok(json!({ "moved_to": [x, y] }))
             }
             "mouse_click" => {
                 self.guard(name, args)?;
-                let x = args["x"].as_i64().map(|v| v as i32);
-                let y = args["y"].as_i64().map(|v| v as i32);
+                let (x, y) = match resolve_endpoint(args, "nx", "ny", "x", "y", false)? {
+                    Some((x, y)) => (Some(x), Some(y)),
+                    None => (None, None),
+                };
                 let button = args["button"].as_str().unwrap_or("left");
                 let clicks = args["clicks"].as_u64().unwrap_or(1).clamp(1, 3) as u32;
                 input::click(x, y, button, clicks)?;
@@ -391,18 +409,38 @@ impl DesktopControl {
             }
             "mouse_drag" => {
                 self.guard(name, args)?;
+                let from = resolve_endpoint(
+                    args,
+                    "from_nx",
+                    "from_ny",
+                    "from_x",
+                    "from_y",
+                    true,
+                )?
+                .expect("required");
+                let to = resolve_endpoint(
+                    args,
+                    "to_nx",
+                    "to_ny",
+                    "to_x",
+                    "to_y",
+                    true,
+                )?
+                .expect("required");
                 input::drag(
-                    (arg_i32(args, "from_x")?, arg_i32(args, "from_y")?),
-                    (arg_i32(args, "to_x")?, arg_i32(args, "to_y")?),
+                    from,
+                    to,
                     args["button"].as_str().unwrap_or("left"),
                     args["duration_ms"].as_u64(),
                 )?;
-                Ok(with_state(json!({ "dragged": true })))
+                Ok(with_state(json!({ "dragged": true, "from": from, "to": to })))
             }
             "mouse_scroll" => {
                 self.guard(name, args)?;
-                if let (Some(x), Some(y)) = (args["x"].as_i64(), args["y"].as_i64()) {
-                    input::move_mouse(x as i32, y as i32, None)?;
+                if let Some((x, y)) =
+                    resolve_endpoint(args, "nx", "ny", "x", "y", false)?
+                {
+                    input::move_mouse(x, y, None)?;
                 }
                 let dx = args["dx"].as_i64().unwrap_or(0) as i32;
                 let dy = args["dy"].as_i64().unwrap_or(0) as i32;
@@ -773,6 +811,51 @@ fn arg_i32(args: &Value, key: &str) -> Result<i32, String> {
         .ok_or_else(|| format!("{key} is required (integer)"))
 }
 
+fn arg_display_id(args: &Value) -> Option<u32> {
+    args.get("display_id")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+}
+
+/// Resolve one (x, y) endpoint.
+///
+/// Relative fraction keys (`fx`, `fy`, e.g. `nx`/`ny` or `from_nx`/`from_ny`)
+/// take precedence and are mapped to absolute screen points on the target
+/// display. Otherwise integer keys (`ix`, `iy`) are used.
+///
+/// `required = false` yields `None` when no position was supplied (a click at
+/// the current cursor). `required = true` errors with the standard messages.
+fn resolve_endpoint(
+    args: &Value,
+    fx: &str,
+    fy: &str,
+    ix: &str,
+    iy: &str,
+    required: bool,
+) -> Result<Option<(i32, i32)>, String> {
+    let nx = args.get(fx).and_then(|v| v.as_f64());
+    let ny = args.get(fy).and_then(|v| v.as_f64());
+    if let (Some(nx), Some(ny)) = (nx, ny) {
+        let displays = geometry::list_displays()?;
+        let display =
+            geometry::display_by_id_or_primary(&displays, arg_display_id(args));
+        return Ok(Some(geometry::fraction_to_point(display, nx, ny)));
+    }
+
+    let x = args.get(ix).and_then(|v| v.as_i64());
+    let y = args.get(iy).and_then(|v| v.as_i64());
+    match (x, y) {
+        (Some(x), Some(y)) => Ok(Some((x as i32, y as i32))),
+        _ if required => {
+            // Reuse the canonical integer-required errors.
+            let _x = arg_i32(args, ix)?;
+            let _y = arg_i32(args, iy)?;
+            unreachable!("arg_i32 errors when the integer keys are missing")
+        }
+        _ => Ok(None),
+    }
+}
+
 fn redact_args(tool: &str, args: &Value, redact: bool) -> Value {
     let mut out = args.clone();
     if redact && matches!(tool, "type_text" | "write_clipboard") {
@@ -826,6 +909,24 @@ export_plugin!(DesktopControl::new());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_resolves_integer_points_and_optional_missing() {
+        let args = json!({ "x": 100, "y": 200 });
+        let p = resolve_endpoint(&args, "nx", "ny", "x", "y", true)
+            .unwrap()
+            .expect("present");
+        assert_eq!(p, (100, 200));
+
+        // No position and not required -> click at current cursor.
+        let args = json!({});
+        assert_eq!(
+            resolve_endpoint(&args, "nx", "ny", "x", "y", false).unwrap(),
+            None
+        );
+        // Required and missing -> error.
+        assert!(resolve_endpoint(&args, "nx", "ny", "x", "y", true).is_err());
+    }
 
     #[test]
     fn tool_defs_have_unique_names_and_object_schemas() {

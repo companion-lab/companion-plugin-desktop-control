@@ -597,6 +597,25 @@ mod tests {
         assert!(macos_button_spec(Button::ScrollUp, Direction::Press).is_err());
     }
 
+    #[test]
+    #[ignore = "posts a real click for the external overlay probe"]
+    fn live_click_probe() {
+        let x = std::env::var("PROBE_X")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400);
+        let y = std::env::var("PROBE_Y")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400);
+        click(Some(x), Some(y), "left", 1).expect("click");
+        std::thread::sleep(Duration::from_millis(400));
+        eprintln!(
+            "PROBE requested=({x},{y}) cursor_after={:?}",
+            cursor_position()
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_keycodes_cover_common_keys() {
