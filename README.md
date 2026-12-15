@@ -18,7 +18,7 @@ installed at the same time.
 | Mouse | `mouse_scroll` | Wheel scroll horizontally/vertically |
 | Keyboard | `type_text` | Type text into the focused control |
 | Keyboard | `press_key` | Press a key with modifiers (e.g. `c` + `meta`) |
-| Screen | `screenshot` | Capture a display or region as an image |
+| Screen | `screenshot` | Capture all displays (or one display/region) as an image |
 | Screen | `list_displays` | Display ids, bounds in points, scale factors |
 | Screen | `list_windows` | Window ids, apps, titles, bounds, focus state |
 | Screen | `focus_window` | Bring a window/app to the front |
@@ -29,8 +29,9 @@ installed at the same time.
 | Advanced | `wait_for` | Wait for a window, text or screen change |
 
 All coordinates are **screen points** (top-left origin across all displays).
-Screenshots are returned as pixels, with the scale factor and display origin in
-the text so pixel coordinates can be converted.
+Screenshots are returned in screen-point space (1 image pixel = 1 point) with
+the capture origin in the text, so positions read from the image are directly
+usable as mouse coordinates.
 
 ## Safety
 

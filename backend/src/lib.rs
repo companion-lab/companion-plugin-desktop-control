@@ -15,7 +15,6 @@ mod safety;
 mod settings;
 mod tools;
 
-use base64::Engine as _;
 use companion_plugin_sdk::{export_plugin, Plugin, PluginCtx, ToolDef};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -126,11 +125,12 @@ fn tool_defs() -> Vec<ToolDef> {
         td(
             "screenshot",
             "- Capture a display or a region and return it as an image plus geometry text.
-- Coordinates in the image are pixels; mouse tools take screen points (see the returned scale factor).
+- The image is in screen-point space (1 image pixel = 1 point); mouse tools take the same coordinates.
 - Use before clicking when you need to see the current screen.",
             schema(
                 json!({
-                    "display": { "type": "integer", "description": "Optional display id from list_displays; default primary" },
+                    "display": { "type": "integer", "description": "Optional display id from list_displays; capture just that display" },
+                    "all_displays": { "type": "boolean", "description": "Capture every display in one image (default true; ignored when display or region is given)" },
                     "region": {
                         "type": "object",
                         "description": "Optional region in absolute screen points",
@@ -143,6 +143,7 @@ fn tool_defs() -> Vec<ToolDef> {
                         "required": ["x", "y", "width", "height"],
                     },
                     "format": { "type": "string", "enum": ["jpeg", "png"], "description": "Image format; default jpeg" },
+                    "grid": { "type": "boolean", "description": "Overlay a coordinate grid labeled in screen points (default true)" },
                     "include_text": { "type": "boolean", "description": "Append an OCR text excerpt (default true). Useful when the model cannot see images." },
                 }),
                 &[],
@@ -345,7 +346,15 @@ impl DesktopControl {
             self.dispatch(name, &args)
         };
 
-        let audit_args = redact_args(name, &args, s.redact_typed_text);
+        let mut audit_args = redact_args(name, &args, s.redact_typed_text);
+        // Record where the pointer actually ended up for mouse actions: the
+        // difference between requested and actual is what separates a bad
+        // coordinate mapping from an event-posting bug.
+        if result.is_ok() && matches!(name, "mouse_move" | "mouse_click" | "mouse_drag") {
+            if let (Ok((x, y)), Some(obj)) = (input::cursor_position(), audit_args.as_object_mut()) {
+                obj.insert("cursor_after".into(), json!([x, y]));
+            }
+        }
         match &result {
             Ok(_) => audit::append(&self.data_dir, s.audit_enabled, name, audit_args, "ok", None),
             Err(e) => audit::append(
@@ -469,22 +478,22 @@ impl DesktopControl {
     /// Screenshot plus a short OCR excerpt in the text field, so text-only
     /// channels (Gemini Live function responses) still get screen feedback.
     fn screenshot(&self, args: &Value) -> Result<Value, String> {
-        let mut shot = screen::screenshot(args)?;
+        let capture = screen::capture(args)?;
+        let mut shot =
+            screen::encode_capture(&capture, args["format"].as_str().unwrap_or("jpeg"))?;
         if !args["include_text"].as_bool().unwrap_or(true) {
             return Ok(shot);
         }
-        let Some(encoded) = shot["companion_media"]["image"]["data_base64"].as_str() else {
-            return Ok(shot);
-        };
-        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
-            return Ok(shot);
-        };
-        let Ok(image) = image::load_from_memory(&bytes) else {
-            return Ok(shot);
-        };
-        let rgba = image.to_rgba8();
-        // Missing models or an OCR failure must never break a capture.
-        let Ok(matches) = self.with_ocr(|engine| engine.find(&rgba, "")) else {
+        // OCR the native-resolution capture: the image handed to the model is
+        // scaled to screen points and would lose small text. Missing models or
+        // an OCR failure must never break a capture.
+        let Ok(matches) = self.with_ocr(|engine| {
+            let mut all = Vec::new();
+            for image in &capture.ocr_images {
+                all.extend(engine.find(image, "")?);
+            }
+            Ok(all)
+        }) else {
             return Ok(shot);
         };
         let mut excerpt = matches
@@ -543,7 +552,8 @@ impl DesktopControl {
                 )
             }
             None => {
-                let display = geometry::primary_display(&displays);
+                let display = screen::frontmost_display(&displays)
+                    .unwrap_or_else(|| geometry::primary_display(&displays));
                 let monitor = xcap::Monitor::all()
                     .map_err(|e| format!("displays: {e}"))?
                     .into_iter()
@@ -857,7 +867,9 @@ mod tests {
         let displays = geometry::list_displays().expect("list displays");
         eprintln!("displays: {} ({})", displays.len(), displays[0].name);
 
-        match screen::screenshot(&json!({})) {
+        match screen::capture(&json!({}))
+            .and_then(|capture| screen::encode_capture(&capture, "jpeg"))
+        {
             Ok(shot) => {
                 let media = &shot["companion_media"];
                 eprintln!(
@@ -951,13 +963,19 @@ mod tests {
     }
 
     /// Exercises real event injection without changing anything: moves the
-    /// pointer to where it already is. Run:
+    /// pointer to where it already is and checks that the position reads back
+    /// unchanged. Run:
     /// cargo test live_mouse_noop -- --ignored --nocapture
     #[test]
     #[ignore = "posts a real (no-op) mouse event"]
     fn live_mouse_noop() {
         let (x, y) = input::cursor_position().expect("cursor position");
         input::move_mouse(x, y, None).expect("post mouse move");
+        let (nx, ny) = input::cursor_position().expect("cursor position");
+        assert!(
+            (nx - x).abs() <= 1 && (ny - y).abs() <= 1,
+            "cursor read-back drifted from ({x}, {y}) to ({nx}, {ny})"
+        );
         eprintln!("posted a no-op mouse move at {x},{y}");
     }
 

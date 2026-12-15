@@ -13,11 +13,108 @@ fn enigo() -> Result<Enigo, String> {
     Enigo::new(&EnigoSettings::default()).map_err(|e| format!("input backend: {e}"))
 }
 
+/// Map a button and direction to the CoreGraphics event it should post.
+///
+/// `Direction::Click` is treated as a press; callers post the matching
+/// release separately so both events share the same click state.
+#[cfg(target_os = "macos")]
+fn macos_button_spec(
+    button: Button,
+    direction: Direction,
+) -> Result<
+    (
+        core_graphics::event::CGEventType,
+        core_graphics::event::CGMouseButton,
+        Option<i64>,
+    ),
+    String,
+> {
+    use core_graphics::event::{CGEventType, CGMouseButton};
+
+    let down = !matches!(direction, Direction::Release);
+    let (down_type, up_type, mouse_button, button_number) = match button {
+        Button::Left => (
+            CGEventType::LeftMouseDown,
+            CGEventType::LeftMouseUp,
+            CGMouseButton::Left,
+            None,
+        ),
+        Button::Right => (
+            CGEventType::RightMouseDown,
+            CGEventType::RightMouseUp,
+            CGMouseButton::Right,
+            None,
+        ),
+        Button::Middle => (
+            CGEventType::OtherMouseDown,
+            CGEventType::OtherMouseUp,
+            CGMouseButton::Center,
+            Some(2),
+        ),
+        Button::Back => (
+            CGEventType::OtherMouseDown,
+            CGEventType::OtherMouseUp,
+            CGMouseButton::Center,
+            Some(3),
+        ),
+        Button::Forward => (
+            CGEventType::OtherMouseDown,
+            CGEventType::OtherMouseUp,
+            CGMouseButton::Center,
+            Some(4),
+        ),
+        Button::ScrollUp
+        | Button::ScrollDown
+        | Button::ScrollLeft
+        | Button::ScrollRight => return Err("scroll buttons are not click events".into()),
+    };
+    Ok((
+        if down { down_type } else { up_type },
+        mouse_button,
+        button_number,
+    ))
+}
+
+/// Post a mouse button event at an explicit screen point.
+///
+/// `enigo`'s macOS backend posts button events at `Enigo::location()`, which
+/// mixes points with physical pixels and lands clicks a screen-height off on
+/// Retina displays. Posting the event ourselves keeps the requested point.
+#[cfg(target_os = "macos")]
+fn macos_post_button(
+    x: i32,
+    y: i32,
+    button: Button,
+    direction: Direction,
+    click_state: i64,
+) -> Result<(), String> {
+    use core_graphics::event::{CGEvent, CGEventTapLocation, EventField};
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+    use core_graphics::geometry::CGPoint;
+
+    let (event_type, mouse_button, button_number) = macos_button_spec(button, direction)?;
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| "create mouse event source".to_string())?;
+    let event = CGEvent::new_mouse_event(
+        source,
+        event_type,
+        CGPoint::new(x as f64, y as f64),
+        mouse_button,
+    )
+    .map_err(|_| "create mouse event".to_string())?;
+    event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
+    if let Some(number) = button_number {
+        event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, number);
+    }
+    event.post(CGEventTapLocation::HID);
+    Ok(())
+}
+
 pub fn move_mouse(x: i32, y: i32, duration_ms: Option<u64>) -> Result<(), String> {
     let mut e = enigo()?;
     match duration_ms {
         Some(ms) if ms > 0 => {
-            let (sx, sy) = e.location().map_err(|err| err.to_string())?;
+            let (sx, sy) = cursor_position()?;
             let steps = ((ms / 16).clamp(1, 120)) as i64;
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
@@ -47,18 +144,37 @@ pub fn parse_button(name: &str) -> Result<Button, String> {
 }
 
 pub fn click(x: Option<i32>, y: Option<i32>, button: &str, clicks: u32) -> Result<(), String> {
-    let mut e = enigo()?;
     if let (Some(x), Some(y)) = (x, y) {
-        e.move_mouse(x, y, Coordinate::Abs)
-            .map_err(|err| err.to_string())?;
+        move_mouse(x, y, None)?;
     }
     let button = parse_button(button)?;
-    for _ in 0..clicks.max(1) {
-        e.button(button, Direction::Click)
-            .map_err(|err| err.to_string())?;
-        thread::sleep(Duration::from_millis(40));
+    let clicks = clicks.max(1);
+
+    #[cfg(target_os = "macos")]
+    {
+        let (x, y) = match (x, y) {
+            (Some(x), Some(y)) => (x, y),
+            _ => cursor_position()?,
+        };
+        for i in 0..clicks {
+            let click_state = i as i64 + 1;
+            macos_post_button(x, y, button, Direction::Press, click_state)?;
+            macos_post_button(x, y, button, Direction::Release, click_state)?;
+            thread::sleep(Duration::from_millis(40));
+        }
+        Ok(())
     }
-    Ok(())
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut e = enigo()?;
+        for _ in 0..clicks {
+            e.button(button, Direction::Click)
+                .map_err(|err| err.to_string())?;
+            thread::sleep(Duration::from_millis(40));
+        }
+        Ok(())
+    }
 }
 
 pub fn drag(
@@ -67,24 +183,44 @@ pub fn drag(
     button: &str,
     duration_ms: Option<u64>,
 ) -> Result<(), String> {
-    let mut e = enigo()?;
     let button = parse_button(button)?;
-    e.move_mouse(from.0, from.1, Coordinate::Abs)
-        .map_err(|err| err.to_string())?;
-    e.button(button, Direction::Press)
-        .map_err(|err| err.to_string())?;
+    move_mouse(from.0, from.1, None)?;
     let ms = duration_ms.unwrap_or(300).clamp(0, 10_000);
     let steps = ((ms / 16).clamp(1, 120)) as i64;
-    for i in 1..=steps {
-        let t = i as f64 / steps as f64;
-        let nx = from.0 as f64 + (to.0 - from.0) as f64 * t;
-        let ny = from.1 as f64 + (to.1 - from.1) as f64 * t;
-        e.move_mouse(nx.round() as i32, ny.round() as i32, Coordinate::Abs)
-            .map_err(|err| err.to_string())?;
-        thread::sleep(Duration::from_millis(ms / steps as u64));
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut e = enigo()?;
+        macos_post_button(from.0, from.1, button, Direction::Press, 1)?;
+        for i in 1..=steps {
+            let t = i as f64 / steps as f64;
+            let nx = from.0 as f64 + (to.0 - from.0) as f64 * t;
+            let ny = from.1 as f64 + (to.1 - from.1) as f64 * t;
+            e.move_mouse(nx.round() as i32, ny.round() as i32, Coordinate::Abs)
+                .map_err(|err| err.to_string())?;
+            thread::sleep(Duration::from_millis(ms / steps as u64));
+        }
+        macos_post_button(to.0, to.1, button, Direction::Release, 1)?;
     }
-    e.button(button, Direction::Release)
-        .map_err(|err| err.to_string())
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut e = enigo()?;
+        e.button(button, Direction::Press)
+            .map_err(|err| err.to_string())?;
+        for i in 1..=steps {
+            let t = i as f64 / steps as f64;
+            let nx = from.0 as f64 + (to.0 - from.0) as f64 * t;
+            let ny = from.1 as f64 + (to.1 - from.1) as f64 * t;
+            e.move_mouse(nx.round() as i32, ny.round() as i32, Coordinate::Abs)
+                .map_err(|err| err.to_string())?;
+            thread::sleep(Duration::from_millis(ms / steps as u64));
+        }
+        e.button(button, Direction::Release)
+            .map_err(|err| err.to_string())?;
+    }
+
+    Ok(())
 }
 
 pub fn scroll(dx: i32, dy: i32) -> Result<(), String> {
@@ -391,9 +527,24 @@ pub fn press_key(key: &str, modifiers: &[String]) -> Result<(), String> {
     }
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn cursor_position() -> Result<(i32, i32), String> {
-    enigo()?.location().map_err(|err| err.to_string())
+    #[cfg(target_os = "macos")]
+    {
+        use core_graphics::event::CGEvent;
+        use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+
+        // A null event carries the current cursor location in the same
+        // top-left-origin point space as the mouse events we post.
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+            .map_err(|_| "create event source".to_string())?;
+        let event = CGEvent::new(source).map_err(|_| "create null event".to_string())?;
+        let point = event.location();
+        Ok((point.x as i32, point.y as i32))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        enigo()?.location().map_err(|err| err.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -414,6 +565,36 @@ mod tests {
         assert!(matches!(parse_button("left").unwrap(), Button::Left));
         assert!(matches!(parse_button("RIGHT").unwrap(), Button::Right));
         assert!(parse_button("wheel").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_button_specs_cover_buttons_and_directions() {
+        use core_graphics::event::{CGEventType, CGMouseButton};
+
+        let (event, mouse_button, number) =
+            macos_button_spec(Button::Left, Direction::Press).unwrap();
+        assert!(matches!(event, CGEventType::LeftMouseDown));
+        assert!(matches!(mouse_button, CGMouseButton::Left));
+        assert_eq!(number, None);
+
+        let (event, _, _) = macos_button_spec(Button::Left, Direction::Release).unwrap();
+        assert!(matches!(event, CGEventType::LeftMouseUp));
+
+        let (event, _, _) = macos_button_spec(Button::Right, Direction::Press).unwrap();
+        assert!(matches!(event, CGEventType::RightMouseDown));
+
+        let (event, _, number) = macos_button_spec(Button::Middle, Direction::Press).unwrap();
+        assert!(matches!(event, CGEventType::OtherMouseDown));
+        assert_eq!(number, Some(2));
+
+        let (_, _, number) = macos_button_spec(Button::Back, Direction::Press).unwrap();
+        assert_eq!(number, Some(3));
+
+        let (_, _, number) = macos_button_spec(Button::Forward, Direction::Press).unwrap();
+        assert_eq!(number, Some(4));
+
+        assert!(macos_button_spec(Button::ScrollUp, Direction::Press).is_err());
     }
 
     #[cfg(target_os = "macos")]
