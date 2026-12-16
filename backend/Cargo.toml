@@ -1,6 +1,6 @@
 [package]
 name = "desktop-control-backend"
-version = "0.1.0"
+version = "0.2.0"
 description = "Cross-platform desktop control backend for companion-tauri"
 authors = ["Companion Lab"]
 license = "MIT"

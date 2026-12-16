@@ -1,6 +1,6 @@
 {
   "name": "companion-plugin-desktop-control",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Cross-platform desktop control plugin for the Companion app.",
   "scripts": {
