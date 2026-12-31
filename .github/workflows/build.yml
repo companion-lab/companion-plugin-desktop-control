@@ -81,6 +81,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
+          # Ubuntu 22.04 ships PipeWire/libspa 0.3.48, but libspa 0.10.1 (via
+          # xcap/ashpd) requires headers from PipeWire >= 0.3.65
+          # (spa_video_info_raw.flags and the 64-bit modifier). Pull the dev
+          # headers from the upstream PPA so the build still targets 22.04's
+          # glibc baseline.
+          sudo apt-get install -y --no-install-recommends software-properties-common gnupg
+          sudo add-apt-repository -y ppa:pipewire-debian/pipewire-upstream
+          sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libwayland-dev \
