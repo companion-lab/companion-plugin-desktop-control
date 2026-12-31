@@ -15,6 +15,7 @@ mod safety;
 mod settings;
 mod tools;
 
+use base64::Engine as _;
 use companion_plugin_sdk::{export_plugin, Plugin, PluginCtx, ToolDef};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -142,6 +143,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "screenshot",
             "- Capture a display or a region and return it as an image plus geometry text.
 - The image is in screen-point space (1 image pixel = 1 point); mouse tools take the same coordinates.
+- Vision-capable models should inspect the image directly and pass include_text=false to skip local OCR. Keep include_text=true only for text-only models that receive the image omitted.
 - Use before clicking when you need to see the current screen.",
             schema(
                 json!({
@@ -160,7 +162,7 @@ fn tool_defs() -> Vec<ToolDef> {
                     },
                     "format": { "type": "string", "enum": ["jpeg", "png"], "description": "Image format; default jpeg" },
                     "grid": { "type": "boolean", "description": "Overlay a coordinate grid labeled in screen points (default true)" },
-                    "include_text": { "type": "boolean", "description": "Append an OCR text excerpt (default true). Useful when the model cannot see images." },
+                    "include_text": { "type": "boolean", "description": "Append a local OCR text excerpt (default true). Vision models can set false; text-only models should leave true." },
                 }),
                 &[],
             ),
@@ -218,14 +220,16 @@ fn tool_defs() -> Vec<ToolDef> {
         td(
             "find_text",
             "- Find text on screen. By default uses OCR over a screenshot; with use_ocr=false it searches the accessibility tree.
-- Returns matches with screen-point coordinates. Set click=true to click the first match.
-- Use when you know what a control says but not where it is.",
+- `query` is the visible label or a short substring, not the user's full sentence. For \"Click Connect on Cloudflare\", query `Connect`.
+- Returns matches with screen-point coordinates; exact label matches are sorted first. Set click=true to activate the best match; for OCR this clicks its center, and for use_ocr=false it presses the Accessibility element.
+- For icon-only controls such as Play/Pause or media buttons, try use_ocr=false with click=true so Accessibility can press the named element. get_accessibility_tree + click_element is the manual fallback.
+- Vision-capable models should prefer screenshot visual reasoning and direct mouse actions only for custom/canvas controls; use find_text/OCR/Accessibility for visible labels and standard app controls.",
             schema(
                 json!({
-                    "query": { "type": "string", "description": "Text to find (case-insensitive)" },
+                    "query": { "type": "string", "description": "Visible label or short substring to find (case-insensitive); not the full instruction" },
                     "window_id": { "type": "integer", "description": "Optional window id to search instead of the primary display" },
                     "use_ocr": { "type": "boolean", "description": "true (default) = OCR; false = accessibility tree text" },
-                    "click": { "type": "boolean", "description": "Click the first match; default false" },
+                    "click": { "type": "boolean", "description": "Click the best/exact match; default false" },
                 }),
                 &["query"],
             ),
@@ -392,7 +396,7 @@ impl DesktopControl {
                 let (x, y) =
                     resolve_endpoint(args, "nx", "ny", "x", "y", true)?.expect("required");
                 input::move_mouse(x, y, args["duration_ms"].as_u64())?;
-                Ok(json!({ "moved_to": [x, y] }))
+                Ok(with_state(json!({ "moved_to": [x, y] })))
             }
             "mouse_click" => {
                 self.guard(name, args)?;
@@ -525,15 +529,25 @@ impl DesktopControl {
         // OCR the native-resolution capture: the image handed to the model is
         // scaled to screen points and would lose small text. Missing models or
         // an OCR failure must never break a capture.
-        let Ok(matches) = self.with_ocr(|engine| {
+        let ocr_result = self.with_ocr(|engine| {
             let mut all = Vec::new();
             for image in &capture.ocr_images {
                 all.extend(engine.find(image, "")?);
             }
             Ok(all)
-        }) else {
-            return Ok(shot);
+        });
+        let matches = match ocr_result {
+            Ok(matches) => matches,
+            Err(error) => {
+                self.log_warn(&format!("screenshot OCR failed: {error}"));
+                return Ok(shot);
+            }
         };
+        self.log_info(&format!(
+            "screenshot OCR: {} line(s) from {} image(s)",
+            matches.len(),
+            capture.ocr_images.len()
+        ));
         let mut excerpt = matches
             .iter()
             .map(|m| m.text.trim())
@@ -548,6 +562,7 @@ impl DesktopControl {
         if excerpt.chars().count() > MAX_CHARS {
             excerpt = excerpt.chars().take(MAX_CHARS).collect::<String>() + "…";
         }
+        self.log_info(&format!("screenshot OCR excerpt:\n{excerpt}"));
         let text = shot["companion_media"]["text"]
             .as_str()
             .unwrap_or("")
@@ -559,22 +574,66 @@ impl DesktopControl {
 
     fn find_text(&self, args: &Value) -> Result<Value, String> {
         let query = args["query"].as_str().ok_or("query is required")?;
+        let needle_text = query.trim();
+        let needle = needle_text.to_lowercase();
         let window_id = args["window_id"].as_u64().map(|v| v as u32);
         let use_ocr = args["use_ocr"].as_bool().unwrap_or(true);
         let click = args["click"].as_bool().unwrap_or(false);
 
         if !use_ocr {
             let tree = platform::accessibility_tree(window_id, 10, 800)?;
-            let needle = query.to_lowercase();
             let matches: Vec<&str> = tree
                 .lines()
                 .filter(|line| line.to_lowercase().contains(&needle))
                 .collect();
-            return Ok(json!({ "source": "accessibility", "matches": matches }));
+
+            let mut response = json!({
+                "source": "accessibility",
+                "query": needle_text,
+                "matches": matches,
+            });
+
+            if click {
+                let best = matches
+                    .iter()
+                    .min_by_key(|line| ax_match_rank(line, &needle))
+                    .copied();
+                let element_ref = best.and_then(extract_ax_ref);
+
+                match (best, element_ref) {
+                    (Some(line), Some(element_ref)) => {
+                        self.log_info(&format!(
+                            "find_text AX click: query={query:?} ref={element_ref} line={}",
+                            line.trim()
+                        ));
+                        self.guard(
+                            "click_element",
+                            &json!({ "element_ref": element_ref }),
+                        )?;
+                        let pressed = platform::press_element(&element_ref)?;
+                        response["clicked"] = json!(true);
+                        response["element_ref"] = json!(element_ref);
+                        response["matched_line"] = json!(line.trim());
+                        response["result"] = json!(pressed);
+                    }
+                    _ => {
+                        response["clicked"] = json!(false);
+                        response["click_error"] = json!(
+                            "No pressable Accessibility element reference matched; use get_accessibility_tree/click_element or OCR/coordinate fallback."
+                        );
+                    }
+                }
+            }
+
+            return Ok(response);
         }
 
+        self.log_info(&format!(
+            "find_text OCR start: query={query:?} window_id={window_id:?} use_ocr={use_ocr} click={click}"
+        ));
+
         let displays = geometry::list_displays()?;
-        let (image, origin_x, origin_y, scale) = match window_id {
+        let (image, origin_x, origin_y, scale, display_id, display_name) = match window_id {
             Some(id) => {
                 let window = screen::list_windows()?
                     .into_iter()
@@ -587,6 +646,8 @@ impl DesktopControl {
                     window.x,
                     window.y,
                     display.scale_factor.max(1.0),
+                    display.id,
+                    display.name.clone(),
                 )
             }
             None => {
@@ -602,12 +663,20 @@ impl DesktopControl {
                     display.x,
                     display.y,
                     display.scale_factor.max(1.0),
+                    display.id,
+                    display.name.clone(),
                 )
             }
         };
 
-        let matches = self.with_ocr(|engine| engine.find(&image, query))?;
-        let results: Vec<Value> = matches
+        self.log_info(&format!(
+            "find_text OCR capture: display={display_id} ({display_name:?}), {}x{} px, origin=({origin_x},{origin_y}), scale={scale:.2}",
+            image.width(),
+            image.height()
+        ));
+
+        let matches = self.with_ocr(|engine| engine.find(&image, needle_text))?;
+        let mut results: Vec<Value> = matches
             .iter()
             .map(|m| {
                 let cx = ((m.bbox.0 + m.bbox.2) as f64 / 2.0) / scale as f64 + origin_x as f64;
@@ -616,29 +685,144 @@ impl DesktopControl {
                     "text": m.text,
                     "x": cx.round() as i32,
                     "y": cy.round() as i32,
-                    "bbox_px": [m.bbox.0, m.bbox.1, m.bbox.2, m.bbox.3],
                 })
             })
             .collect();
 
+        results.sort_by(|a, b| {
+            let rank = |value: &Value| {
+                let text = value["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                if text == needle {
+                    0
+                } else if text.starts_with(needle.as_str()) {
+                    1
+                } else {
+                    2
+                }
+            };
+            rank(a).cmp(&rank(b))
+        });
+
+        self.log_info(&format!(
+            "find_text OCR results: {} match(es) for {query:?}",
+            results.len()
+        ));
+        for (index, m) in results.iter().enumerate() {
+            self.log_info(&format!(
+                "find_text OCR match[{index}]: text={:?} x={} y={}",
+                m["text"].as_str().unwrap_or(""),
+                m["x"],
+                m["y"]
+            ));
+        }
+
         if click {
-            if let Some(first) = results.first() {
-                let x = first["x"].as_i64().unwrap_or(0) as i32;
-                let y = first["y"].as_i64().unwrap_or(0) as i32;
-                self.guard("mouse_click", &json!({ "x": x, "y": y }))?;
-                input::click(Some(x), Some(y), "left", 1)?;
+            match results.first() {
+                Some(first) => {
+                    let x = first["x"].as_i64().unwrap_or(0) as i32;
+                    let y = first["y"].as_i64().unwrap_or(0) as i32;
+                    self.log_info(&format!("find_text OCR click: first match at ({x},{y})"));
+                    self.guard("mouse_click", &json!({ "x": x, "y": y }))?;
+                    input::click(Some(x), Some(y), "left", 1)?;
+                }
+                None => self.log_warn("find_text OCR click requested but no matches were found"),
             }
         }
 
         Ok(json!({ "source": "ocr", "matches": results }))
     }
 
+    /// OCR an image uploaded from the settings UI.
+    ///
+    /// The returned `nx`/`ny` values are the match center as fractions of the
+    /// uploaded image. For a full-display screenshot they can be passed
+    /// directly to `mouse_move` with the selected `display_id`; cropped images
+    /// need explicit origin/scale mapping.
+    fn ocr_image(&self, payload: &Value) -> Result<Value, String> {
+        let data_url = payload["image_base64"]
+            .as_str()
+            .ok_or("image_base64 is required")?;
+        let query = payload["query"].as_str().unwrap_or("");
+        let display_id = payload["display_id"].as_u64().map(|v| v as u32);
+
+        let encoded = data_url.split(',').next_back().unwrap_or(data_url).trim();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| format!("decode image_base64: {e}"))?;
+        let image = image::load_from_memory(&bytes)
+            .map_err(|e| format!("load uploaded image: {e}"))?
+            .to_rgba8();
+        let (width, height) = image.dimensions();
+        if width == 0 || height == 0 {
+            return Err("uploaded image has empty dimensions".into());
+        }
+
+        self.log_info(&format!(
+            "ocr_image request: {width}x{height}, {} image bytes, query={query:?}, display_id={display_id:?}",
+            bytes.len()
+        ));
+
+        let matches = self.with_ocr(|engine| engine.find(&image, query))?;
+        let results: Vec<Value> = matches
+            .iter()
+            .map(|m| {
+                let center_x = (m.bbox.0 + m.bbox.2) as f64 / 2.0;
+                let center_y = (m.bbox.1 + m.bbox.3) as f64 / 2.0;
+                let nx = (center_x / width as f64).clamp(0.0, 1.0);
+                let ny = (center_y / height as f64).clamp(0.0, 1.0);
+                json!({
+                    "text": m.text,
+                    "bbox_px": [m.bbox.0, m.bbox.1, m.bbox.2, m.bbox.3],
+                    "center_px": [center_x.round() as i64, center_y.round() as i64],
+                    "nx": nx,
+                    "ny": ny,
+                })
+            })
+            .collect();
+
+        self.log_info(&format!(
+            "ocr_image results: {} match(es) for {query:?}",
+            results.len()
+        ));
+
+        Ok(json!({
+            "image_size": [width, height],
+            "display_id": display_id,
+            "matches": results,
+        }))
+    }
+
     fn with_ocr<T>(&self, f: impl FnOnce(&ocr::Ocr) -> Result<T, String>) -> Result<T, String> {
         let mut guard = self.ocr.lock();
         if guard.is_none() {
-            *guard = Some(ocr::Ocr::load(&ocr::assets_dir(&self.plugin_dir))?);
+            let assets_dir = ocr::assets_dir(&self.plugin_dir);
+            self.log_info(&format!("loading OCR models from {}", assets_dir.display()));
+            let engine = ocr::Ocr::load(&assets_dir).map_err(|error| {
+                self.log_warn(&format!("OCR engine load failed: {error}"));
+                error
+            })?;
+            *guard = Some(engine);
+            self.log_info("OCR engine ready");
         }
         f(guard.as_ref().expect("ocr initialized"))
+    }
+
+    fn log_info(&self, message: &str) {
+        match &self.ctx {
+            Some(ctx) => ctx.info(message),
+            None => eprintln!("[desktop-control] {message}"),
+        }
+    }
+
+    fn log_warn(&self, message: &str) {
+        match &self.ctx {
+            Some(ctx) => ctx.warn(message),
+            None => eprintln!("[desktop-control] WARN: {message}"),
+        }
     }
 
     fn wait_for(&self, args: &Value) -> Result<Value, String> {
@@ -749,6 +933,7 @@ impl DesktopControl {
             "desktop-control.request_accessibility" => {
                 Ok(platform::request_accessibility_permission())
             }
+            "desktop-control.ocr_image" => self.ocr_image(&payload),
             other => Err(format!("unknown method: {other}")),
         }
     }
@@ -842,10 +1027,44 @@ fn resolve_endpoint(
         return Ok(Some(geometry::fraction_to_point(display, nx, ny)));
     }
 
-    let x = args.get(ix).and_then(|v| v.as_i64());
-    let y = args.get(iy).and_then(|v| v.as_i64());
+    let x = args.get(ix).and_then(|v| v.as_f64());
+    let y = args.get(iy).and_then(|v| v.as_f64());
     match (x, y) {
-        (Some(x), Some(y)) => Ok(Some((x as i32, y as i32))),
+        (Some(x), Some(y)) => {
+            let x = x.round() as i32;
+            let y = y.round() as i32;
+            // Best-effort bounds check: display enumeration is unavailable in
+            // some headless test environments, where coordinate resolution must
+            // remain pure. On real desktops this catches pixel/normalized mixups.
+            if let Ok(displays) = geometry::list_displays() {
+                if !displays.is_empty() {
+                    let in_bounds = displays.iter().any(|d| {
+                        let right = d.x + d.width as i32;
+                        let bottom = d.y + d.height as i32;
+                        x >= d.x && x <= right && y >= d.y && y <= bottom
+                    });
+                    if !in_bounds {
+                        let bounds = displays
+                            .iter()
+                            .map(|d| {
+                                let right = d.x + d.width as i32;
+                                let bottom = d.y + d.height as i32;
+                                format!(
+                                    "display {}: x {}..{}, y {}..{}",
+                                    d.id, d.x, right, d.y, bottom
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        return Err(format!(
+                            "point ({x}, {y}) is outside every display bounds [{bounds}]. \
+Use nx/ny fractions 0..1 from the screenshot, or read the labeled grid for absolute screen points."
+                        ));
+                    }
+                }
+            }
+            Ok(Some((x, y)))
+        }
         _ if required => {
             // Reuse the canonical integer-required errors.
             let _x = arg_i32(args, ix)?;
@@ -864,6 +1083,51 @@ fn redact_args(tool: &str, args: &Value, redact: bool) -> Value {
         }
     }
     out
+}
+
+/// Extract an `ax:<pid>:<path>` reference from an accessibility-tree line.
+fn extract_ax_ref(line: &str) -> Option<String> {
+    let start = line.rfind("ax:")?;
+    let reference = line[start..]
+        .trim()
+        .trim_end_matches(']')
+        .trim_end_matches(')')
+        .trim_end_matches('"')
+        .trim();
+    if reference.is_empty() {
+        None
+    } else {
+        Some(reference.to_string())
+    }
+}
+
+/// Rank Accessibility matches so exact names win over broad substrings such as
+/// `Playback` when the user asked for `Play`.
+fn ax_match_rank(line: &str, needle: &str) -> u8 {
+    let lower = line.to_lowercase();
+    if let Some(start) = lower.find("name=\"") {
+        let rest = &lower[start + 6..];
+        if let Some(end) = rest.find('"') {
+            let name = rest[..end].trim();
+            if name == needle {
+                return 0;
+            }
+            if name.starts_with(needle) {
+                return 1;
+            }
+            if name.split_whitespace().any(|word| word == needle) {
+                return 2;
+            }
+        }
+    }
+
+    if lower.contains(&format!("\"{needle}\"")) {
+        0
+    } else if lower.trim_start().starts_with(needle) {
+        1
+    } else {
+        3
+    }
 }
 
 impl Default for DesktopControl {

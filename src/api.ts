@@ -1,5 +1,12 @@
 import type { PluginContext } from "@companion-lab/plugin";
-import type { AuditEntry, PermissionStatus, Settings } from "./types";
+import type {
+  AuditEntry,
+  DisplayInfo,
+  MouseActionResult,
+  OcrImageResult,
+  PermissionStatus,
+  Settings,
+} from "./types";
 
 export const api = {
   getSettings: (ctx: PluginContext) =>
@@ -18,6 +25,45 @@ export const api = {
     ctx.backend.call<PermissionStatus>(
       "desktop-control.request_accessibility",
     ),
+  ocrImage: (
+    ctx: PluginContext,
+    payload: {
+      image_base64: string;
+      query?: string;
+      display_id?: number;
+    },
+  ) => ctx.backend.call<OcrImageResult>("desktop-control.ocr_image", payload),
+  listDisplays: (ctx: PluginContext) =>
+    ctx.backend.call<{ displays: DisplayInfo[] }>("tool", {
+      name: "list_displays",
+      args: {},
+    }),
+  moveMouse: (
+    ctx: PluginContext,
+    payload: {
+      nx: number;
+      ny: number;
+      display_id?: number;
+      duration_ms?: number;
+    },
+  ) =>
+    ctx.backend.call<MouseActionResult>("tool", {
+      name: "mouse_move",
+      args: payload,
+    }),
+  clickMouse: (
+    ctx: PluginContext,
+    payload: {
+      nx: number;
+      ny: number;
+      display_id?: number;
+      clicks?: number;
+    },
+  ) =>
+    ctx.backend.call<MouseActionResult>("tool", {
+      name: "mouse_click",
+      args: { button: "left", clicks: 1, ...payload },
+    }),
   auditTail: (ctx: PluginContext, limit = 50) =>
     ctx.backend.call<{ entries: AuditEntry[] }>(
       "desktop-control.audit_tail",

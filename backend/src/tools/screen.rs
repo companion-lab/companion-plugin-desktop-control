@@ -422,6 +422,11 @@ convert image pixel (px, py) with point = ({origin_x}, {origin_y}) + (px * {:.2}
 read the target's coordinates from it.",
         );
     }
+    text.push_str(
+        " Vision models should prefer nx/ny fractions measured from the image top-left \
+(nx=px/width, ny=py/height; range 0..1, not 0..1000 and not physical Retina pixels). \
+mouse_move/mouse_click accept nx/ny directly; pass display_id for the target display.",
+    );
 
     Ok(json!({
         "companion_media": {
