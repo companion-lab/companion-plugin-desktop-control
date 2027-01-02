@@ -1,10 +1,16 @@
 {
   "id": "desktop-control",
   "name": "Desktop Control",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Cross-platform desktop control: mouse, keyboard, screenshots, windows, accessibility tree, OCR text finding, clipboard and waits.",
   "abi": 3,
-  "permissions": ["storage", "events", "tools", "capabilities", "screen"],
+  "permissions": [
+    "storage",
+    "events",
+    "tools",
+    "capabilities",
+    "screen"
+  ],
   "versionCheckUrl": "https://github.com/companion-lab/companion-plugin-desktop-control/releases/latest",
   "updateUrl": "https://github.com/companion-lab/companion-plugin-desktop-control/releases/download/v{version}/desktop-control-{version}-{platform}.zip",
   "backend": {
